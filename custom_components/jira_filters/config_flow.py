@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN
+from .const import DOMAIN, make_entry_unique_id
 
 def _extract_basename_from_url(url: str) -> str:
     """Extract basename from URL for default connection name."""
@@ -74,52 +74,40 @@ STEP_OPTIONS_FILTER_SCHEMA = vol.Schema(
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str, Any]:
     """Validate the user input allows us to connect.
 
-    Data has the keys from STEP_USER_DATA_SCHEMA with values provided by the user.
+    Raises InvalidAuth for rejected credentials and CannotConnect for anything else.
     """
     base_url = data["base_url"].rstrip("/")
-    email = data["email"]
-    api_token = data["api_token"]
+    display_name = await hass.async_add_executor_job(
+        _test_jira_connection, base_url, data["email"], data["api_token"]
+    )
+    return {"title": f"Jira ({base_url})", "display_name": display_name}
 
-    # Test connection to Jira API
+
+def _test_jira_connection(base_url: str, email: str, api_token: str) -> str:
+    """Call /myself and return the account's display name."""
     try:
-        response = await hass.async_add_executor_job(
-            _test_jira_connection, base_url, email, api_token
+        response = requests.get(
+            f"{base_url}/rest/api/3/myself",
+            auth=(email, api_token),
+            headers={"Accept": "application/json"},
+            timeout=30,
         )
-        if not response:
-            raise CannotConnect
-
-        return {"title": f"Jira ({base_url})"}
-
     except requests.exceptions.RequestException as err:
-        _LOGGER.error("Error connecting to Jira: %s", err)
+        _LOGGER.error("Failed to connect to Jira at %s: %s", base_url, err)
         raise CannotConnect from err
 
-
-def _test_jira_connection(base_url: str, email: str, api_token: str) -> bool:
-    """Test connection to Jira API."""
+    if response.status_code in (401, 403):
+        _LOGGER.warning("Jira rejected the credentials for %s (HTTP %s)", email, response.status_code)
+        raise InvalidAuth
     try:
-        session = requests.Session()
-        session.auth = (email, api_token)
-        session.headers.update({
-            'Accept': 'application/json',
-            'Content-Type': 'application/json'
-        })
-
-        # Test with a simple API call to get current user
-        response = session.get(
-            f"{base_url}/rest/api/3/myself",
-            timeout=30,
-            verify=True
-        )
         response.raise_for_status()
-        
         user_data = response.json()
-        _LOGGER.info("Successfully connected to Jira as: %s", user_data.get('displayName', email))
-        return True
+    except (requests.exceptions.RequestException, ValueError) as err:
+        _LOGGER.error("Unexpected response from Jira at %s: %s", base_url, err)
+        raise CannotConnect from err
 
-    except requests.exceptions.RequestException as err:
-        _LOGGER.error("Failed to connect to Jira: %s", err)
-        return False
+    _LOGGER.debug("Connected to Jira as %s", user_data.get("displayName", email))
+    return user_data.get("displayName", email)
 
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -144,7 +132,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors = {}
 
         try:
-            info = await validate_input(self.hass, user_input)
+            await validate_input(self.hass, user_input)
         except CannotConnect:
             errors["base"] = "cannot_connect"
         except InvalidAuth:
@@ -156,7 +144,13 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # Set default name if not provided
             if not user_input.get("name"):
                 user_input["name"] = _extract_basename_from_url(user_input["base_url"])
-            
+
+            # Prevent adding the same Jira site + account twice
+            await self.async_set_unique_id(
+                make_entry_unique_id(user_input["base_url"], user_input["email"])
+            )
+            self._abort_if_unique_id_configured()
+
             self._data = user_input
             return await self.async_step_filter()
 
@@ -171,6 +165,14 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if user_input is None:
             return self.async_show_form(
                 step_id="filter", data_schema=STEP_FILTER_DATA_SCHEMA
+            )
+
+        # Reject a filter that is already configured
+        if any(f["filter_id"] == user_input["filter_id"] for f in self._filters):
+            return self.async_show_form(
+                step_id="filter",
+                data_schema=STEP_FILTER_DATA_SCHEMA,
+                errors={"base": "duplicate_filter"}
             )
 
         # Validate filter exists and get filter name
@@ -294,7 +296,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
 
         try:
             # Test the new connection settings
-            info = await validate_input(self.hass, user_input)
+            await validate_input(self.hass, user_input)
         except CannotConnect:
             errors["base"] = "cannot_connect"
         except InvalidAuth:
@@ -311,11 +313,22 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             self._data.update(user_input)
             
             # Update the config entry
-            self.hass.config_entries.async_update_entry(
-                self.config_entry,
-                data=self._data
+            new_unique_id = make_entry_unique_id(self._data["base_url"], self._data["email"])
+            taken = any(
+                e.unique_id == new_unique_id
+                for e in self.hass.config_entries.async_entries(DOMAIN)
+                if e.entry_id != self.config_entry.entry_id
             )
-            
+            if taken:
+                errors["base"] = "already_configured"
+            else:
+                self.hass.config_entries.async_update_entry(
+                    self.config_entry,
+                    data=self._data,
+                    unique_id=new_unique_id,
+                )
+
+        if not errors:
             # Reload the integration to apply changes
             await self.hass.config_entries.async_reload(self.config_entry.entry_id)
             
@@ -326,6 +339,7 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             vol.Required("base_url", default=self._data.get("base_url", "")): str,
             vol.Required("email", default=self._data.get("email", "")): str,
             vol.Required("api_token", default=self._data.get("api_token", "")): str,
+            vol.Optional("name", default=self._data.get("name", "")): str,
             vol.Optional("max_results", default=self._data.get("max_results", 100)): int,
             vol.Optional("refresh_minutes", default=self._data.get("refresh_minutes", 5)): int,
         })
@@ -380,6 +394,14 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
             return self.async_show_form(
                 step_id="add_filter",
                 data_schema=STEP_OPTIONS_FILTER_SCHEMA
+            )
+
+        # Reject a filter that is already configured
+        if any(f["filter_id"] == user_input["filter_id"] for f in self._filters):
+            return self.async_show_form(
+                step_id="add_filter",
+                data_schema=STEP_OPTIONS_FILTER_SCHEMA,
+                errors={"base": "duplicate_filter"}
             )
 
         # Validate filter exists and get filter name
@@ -648,99 +670,6 @@ def _validate_filter(base_url: str, email: str, api_token: str, filter_id: str) 
 
     except requests.exceptions.RequestException:
         return False, ""
-
-
-def _test_filter_count(base_url: str, email: str, api_token: str, filter_id: str, max_results: int = 100) -> dict[str, Any]:
-    """Test a filter and return the count and basic info."""
-    try:
-        session = requests.Session()
-        session.auth = (email, api_token)
-        session.headers.update({
-            'Accept': 'application/json',
-            'Content-Type': 'application/json'
-        })
-
-        # Get filter details
-        filter_response = session.get(
-            f"{base_url}/rest/api/3/filter/{filter_id}",
-            timeout=30,
-            verify=True
-        )
-        filter_response.raise_for_status()
-        filter_data = filter_response.json()
-        
-        jql = filter_data.get("jql", "")
-        filter_name = filter_data.get("name", f"Filter {filter_id}")
-        
-        # Search for issues using the filter's JQL
-        search_payload = {
-            'jql': jql,
-            'maxResults': max_results,
-            'fields': ['summary', 'status', 'assignee', 'priority', 'issuetype', 'updated', 'created'],
-        }
-
-        # Try the new JQL endpoint first
-        try:
-            jql_response = session.post(
-                f"{base_url}/rest/api/3/search/jql",
-                json=search_payload,
-                timeout=30,
-                verify=True,
-            )
-            jql_response.raise_for_status()
-            search_response = jql_response
-        except requests.exceptions.HTTPError:
-            # Fall back to legacy endpoints
-            try:
-                post_response = session.post(
-                    f"{base_url}/rest/api/3/search",
-                    json=search_payload,
-                    timeout=30,
-                    verify=True,
-                )
-                post_response.raise_for_status()
-                search_response = post_response
-            except requests.exceptions.HTTPError:
-                get_response = session.get(
-                    f"{base_url}/rest/api/3/search",
-                    params={
-                        'jql': jql,
-                        'maxResults': max_results,
-                        'fields': 'summary,status,assignee,priority,issuetype,updated,created',
-                    },
-                    timeout=30,
-                    verify=True,
-                )
-                get_response.raise_for_status()
-                search_response = get_response
-        
-        search_data = search_response.json()
-        issues = search_data.get("issues", [])
-        
-        return {
-            "success": True,
-            "filter_name": filter_name,
-            "jql": jql,
-            "total_count": len(issues),
-            "max_results": max_results,
-            "sample_issues": [
-                {
-                    "key": issue.get("key"),
-                    "summary": issue.get("fields", {}).get("summary", ""),
-                    "status": issue.get("fields", {}).get("status", {}).get("name", ""),
-                }
-                for issue in issues[:5]  # Show first 5 issues as sample
-            ]
-        }
-
-    except requests.exceptions.RequestException as e:
-        return {
-            "success": False,
-            "error": str(e),
-            "filter_name": f"Filter {filter_id}",
-            "jql": "",
-            "total_count": 0
-        }
 
 
 class CannotConnect(HomeAssistantError):
