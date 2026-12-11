@@ -68,7 +68,7 @@ To monitor another Jira site or account, add the integration again. Each site + 
 
 Each filter creates a sensor, e.g. `sensor.jira_filter_my_open_issues`.
 
-**State:** total number of issues matching the filter.
+**State:** total number of issues matching the filter, in the unit `issues`. The sensor is a measurement, so Home Assistant keeps long-term statistics: use it in a statistics graph to see how a queue changes over weeks and months. If a filter can't be fetched, its sensor shows as unavailable rather than 0.
 
 | Attribute | Description |
 | --- | --- |
