@@ -6,7 +6,7 @@ from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -55,6 +55,11 @@ async def async_setup_entry(
 
 class JiraFilterSensor(CoordinatorEntity, SensorEntity):
     """Representation of a Jira Filter sensor."""
+
+    # Numeric count with a unit, so Home Assistant keeps long-term statistics
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "issues"
+    _attr_suggested_display_precision = 0
 
     def __init__(
         self,
