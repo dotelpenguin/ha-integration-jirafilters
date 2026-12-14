@@ -2,6 +2,14 @@
 
 All notable changes to this integration are listed here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## 1.2.1
+
+### Fixes
+- The `v1.2.0` release was built from an older commit, so installing it from HACS ran the 1.1.x code: counts stopped at Max Results (100 by default), sensors had no unit (dashboards drew them as timelines instead of line graphs), and sensors came back under new entity IDs with a `_2`/`_3` suffix. This release ships the intended 1.2.0 code.
+
+### Upgrading from v1.2.0
+- After updating and restarting, your original sensors come back under their original entity IDs, with their history. The duplicate `_2`/`_3`/`_4` sensors that v1.2.0 created show as unavailable. You can delete them from **Settings → Entities**.
+
 ## 1.2.0
 
 ### Highlights
